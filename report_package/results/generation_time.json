@@ -1,0 +1,24 @@
+{
+  "n_samples": 100,
+  "device": "cpu",
+  "models": {
+    "llm_weather_attn": {
+      "time_sec": 0.2693662919991766,
+      "time_sec_std": 0.0,
+      "n_samples": 100,
+      "relative_to_gan": 29.331815374558186
+    },
+    "gan": {
+      "time_sec": 0.009183417001622729,
+      "time_sec_std": 0.0,
+      "n_samples": 100,
+      "relative_to_gan": 1.0
+    },
+    "ddpm": {
+      "time_sec": 11.033413000004657,
+      "time_sec_std": 0.0,
+      "n_samples": 100,
+      "relative_to_gan": 1201.449634493896
+    }
+  }
+}

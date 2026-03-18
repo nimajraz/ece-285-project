@@ -1,0 +1,39 @@
+{
+  "n_samples": 300,
+  "device": "cpu",
+  "top_p": 0.9,
+  "temps": [
+    0.8,
+    1.0,
+    1.2
+  ],
+  "models": [
+    "LLM+WA"
+  ],
+  "metrics": {
+    "0.8": {
+      "mmd": 0.0004468151444185775,
+      "wasserstein": 0.00627483213216894,
+      "acf_error": 0.015140296891331673,
+      "profile_rmse": 0.006589664611965418,
+      "coverage": 0.9,
+      "variance_ratio": 0.8927286863327026
+    },
+    "1.0": {
+      "mmd": 0.0,
+      "wasserstein": 0.004482095838627883,
+      "acf_error": 0.01785694683591525,
+      "profile_rmse": 0.004447289742529392,
+      "coverage": 0.9,
+      "variance_ratio": 1.0389323234558105
+    },
+    "1.2": {
+      "mmd": 0.0,
+      "wasserstein": 0.004084321542953448,
+      "acf_error": 0.010236489896972975,
+      "profile_rmse": 0.004197107162326574,
+      "coverage": 0.9,
+      "variance_ratio": 1.216154932975769
+    }
+  }
+}
