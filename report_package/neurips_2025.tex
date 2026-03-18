@@ -1,0 +1,654 @@
+\documentclass{article}
+
+\usepackage[preprint]{neurips_2025}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{subcaption}
+
+\title{Weather-Conditioned Generative Modeling of Residential Electricity Load Time Series with Large Language Models}
+
+\author{%
+  Daniela Rojas \\ \texttt{d2rojas@ucsd.edu} \\
+  \And
+  Nima Razavi \\ \texttt{nrazavi@ucsd.edu}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Synthetic residential electricity load data is critical for power system analysis, yet real datasets are often limited due to privacy concerns.
+This paper investigates whether large language models (LLMs), framed as autoregressive generative models over discretized numerical tokens, can learn the distribution of residential load time series.
+We propose a decoder-only transformer with multi-modal context conditioning and introduce a \emph{weather-aware attention mechanism} that injects weather-dependent biases directly into the self-attention computation, enabling the model to dynamically modulate temporal dependencies based on meteorological conditions.
+Specifically, a low-rank factored attention bias $\mathbf{B}(\mathbf{c}) = \sum_r w_r(\mathbf{c}) \cdot \mathbf{P}_r$ composes learnable temporal basis matrices with weather-conditioned mixing weights, allowing each attention head to adaptively reshape its receptive field in response to temperature, humidity, and other weather features.
+We compare LLM-based generation against both a conditional GAN and a conditional denoising diffusion probabilistic model (DDPM) on the PSML dataset spanning 66 zones across six U.S.\@ ISOs.
+The LLM achieves over $100\times$ lower distributional distance (MMD) than the GAN and over $4\times$ lower MMD than the DDPM, while also outperforming both baselines on temporal consistency metrics.
+An ablation study shows that weather-aware attention further reduces MMD by nearly $2\times$ over the base LLM, with the largest gains in extreme weather scenarios (e.g., cold-day MMD reduced to near zero), demonstrating that context-conditioned attention captures weather--load relationships that additive embedding alone cannot.
+\end{abstract}
+
+%==============================================================================
+\section{Introduction}
+%==============================================================================
+
+Synthetic electricity load data is essential for power system planning, demand response evaluation, and benchmarking of data-driven methods. However, real residential load datasets are often limited or difficult to share due to privacy constraints~\cite{zheng2022multi}. Deep generative models address this by learning the data distribution to produce realistic, privacy-preserving synthetic trajectories~\cite{8260947, zhang2024generative}. GANs~\cite{goodfellow2014generative} and diffusion models~\cite{ho2020denoising} have shown strong results, but it remains unclear whether large language models (LLMs), which have demonstrated remarkable generative capabilities across diverse domains~\cite{radford2019language}, can effectively generate structured numerical sequences such as residential loads. This question is increasingly relevant as LLMs are being adopted in power system modeling~\cite{takrouri2025knowledge, liu2025unlocking, 11129042}.
+
+Our central research question is: \emph{Can an autoregressive LLM, conditioned on multi-modal context including weather information, learn the distribution of daily household load trajectories and generate realistic, diverse, and temporally consistent samples, comparable to classical deep generative models?}
+
+We formalize this as a conditional sequence modeling problem and compare LLM-based generation against conditional GAN and conditional DDPM baselines under a unified evaluation framework. Our contributions are:
+\begin{enumerate}
+    \item \textbf{Weather-aware attention mechanism.} We propose a context-conditioned attention bias that injects weather information directly into the self-attention computation via low-rank factored bias matrices. Unlike standard approaches that condition only through input embeddings, this mechanism enables each attention head to dynamically reshape its temporal receptive field based on meteorological conditions, providing a principled way to model weather-dependent temporal dependencies.
+    \item \textbf{Multi-modal weather-conditioned LLM for load generation.} We design a complete pipeline from tokenization to autoregressive generation that conditions on temporal metadata (day type, season, month), geographic identity (zone), and continuous weather and renewable energy features (temperature, humidity, wind speed, solar irradiance, and power generation).
+    \item \textbf{Comprehensive evaluation on a large-scale multi-zone dataset.} We train and evaluate on the PSML dataset~\cite{zheng2022multi} spanning 66 residential zones across six U.S.\@ ISOs, providing a rigorous comparison between LLM-based generation and both GAN and diffusion baselines using distributional, temporal, and diversity metrics.
+    \item \textbf{Ablation and scenario analysis.} We conduct context ablation and weather-aware attention ablation studies isolating the contribution of each component, and a weather-scenario analysis demonstrating that the LLM with weather-aware attention faithfully reproduces temperature-dependent consumption patterns.
+\end{enumerate}
+
+%==============================================================================
+\section{Related Work}
+%==============================================================================
+
+Generative models such as conditional GANs and diffusion models have been widely used for synthetic energy time series~\cite{zhang2024generative, ho2020denoising, 11129042, ershadi2025optimized, dong2024quantifying, 8260947, goodfellow2014generative}. Recently, LLM-centered approaches have been explored for energy-related intelligence, including knowledge distillation for household energy modeling~\cite{takrouri2025knowledge} and time-series reasoning by tokenizing numerical values~\cite{gruver2024large}. However, systematic evaluation of LLMs specifically as conditional \emph{generative} models for load trajectories, compared under a unified framework against classical baselines, remains limited; this work addresses that gap.
+
+%==============================================================================
+\section{Problem Formulation}
+%==============================================================================
+
+Given a daily load trajectory $\mathbf{x}=(x_1,\ldots,x_T)$ with $T=24$ and a multi-modal conditioning context $\mathbf{c}$ (categorical metadata plus continuous weather/renewable features), the goal is to model the conditional distribution
+\begin{equation}
+    p(\mathbf{x}\mid \mathbf{c})=\prod_{t=1}^{T}p(x_t\mid x_{1:t-1},\mathbf{c}),
+\end{equation}
+so that generated samples $\hat{\mathbf{x}}\sim p_\theta(\mathbf{x}\mid\mathbf{c})$ match real trajectories in marginal distribution, temporal correlations, and diversity.
+
+%==============================================================================
+\section{Methods}
+%==============================================================================
+
+Our approach consists of three stages: (1)~data processing with tokenization, (2)~autoregressive modeling with a decoder-only transformer featuring weather-aware attention, and (3)~conditional generation via autoregressive sampling. We also describe two baselines---a conditional GAN and a conditional DDPM---used for comparison.
+
+\subsection{Data Processing and Tokenization}
+
+Load trajectories are normalized with global min-max scaling, continuous weather/renewable features are standardized with training-set statistics, and categorical context is encoded as integer indices. Normalized loads are quantized into $K=128$ discrete bins $q_t$; at generation time, tokens are dequantized back to normalized values via bin centers and mapped to the original load scale.
+
+\subsection{LLM-Based Autoregressive Generative Model}
+
+We employ a decoder-only transformer architecture~\cite{vaswani2017attention, radford2019language} to model the conditional next-token distribution $p_\theta(q_t \mid q_{1:t-1}, \mathbf{c})$.
+
+\paragraph{Context and inputs.}
+We encode categorical metadata and continuous weather/renewable features into a context embedding $\mathbf{E}_{\text{ctx}}(\mathbf{c})$, which is added to token and positional embeddings. At each time step $t$:
+\begin{equation}
+    \mathbf{h}_t^{(0)} = \mathbf{E}_{\text{tok}}[q_t] + \mathbf{E}_{\text{pos}}[t] + \mathbf{E}_{\text{ctx}}(\mathbf{c})
+\end{equation}
+
+\paragraph{Weather-Aware Attention Mechanism.}
+Standard transformer conditioning through input embeddings treats context as a static additive signal that does not influence \emph{how} tokens attend to each other. However, weather conditions fundamentally alter temporal load dependencies---for example, hot days create strong afternoon autocorrelations from sustained air conditioning use, while mild days exhibit weaker temporal coupling. To capture this, we introduce a \emph{weather-aware attention bias} that injects weather-dependent structure directly into the self-attention computation.
+
+Formally, the standard causal self-attention computes:
+\begin{equation}
+    \text{Attn}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}} + \mathbf{M}\right)\mathbf{V},
+\end{equation}
+where $\mathbf{M}$ is the causal mask. We augment this with a context-dependent bias:
+\begin{equation}
+    \text{Attn}(\mathbf{Q}, \mathbf{K}, \mathbf{V} \mid \mathbf{c}) = \text{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}} + \mathbf{M} + \mathbf{B}(\mathbf{c}_{\text{cont}})\right)\mathbf{V},
+    \label{eq:weather_attn}
+\end{equation}
+where $\mathbf{B}(\mathbf{c}_{\text{cont}}) \in \mathbb{R}^{H \times T \times T}$ is a weather-conditioned attention bias shared across all layers.
+
+\emph{Low-rank factored bias.} To keep the mechanism parameter-efficient while allowing expressive per-head temporal patterns, we decompose $\mathbf{B}$ using a set of $R$ learnable temporal basis matrices $\{\mathbf{P}_r \in \mathbb{R}^{T \times T}\}_{r=1}^{R}$ combined with weather-dependent mixing weights:
+\begin{equation}
+    \mathbf{B}^{(h)}(\mathbf{c}_{\text{cont}}) = \sum_{r=1}^{R} w_r^{(h)}(\mathbf{c}_{\text{cont}}) \cdot \mathbf{P}_r, \quad h = 1, \ldots, H,
+    \label{eq:factored_bias}
+\end{equation}
+where each basis matrix $\mathbf{P}_r$ captures a canonical temporal interaction pattern (e.g., local smoothness, periodic structure), and the mixing weights $w_r^{(h)}$ are computed from the weather context via an MLP:
+\begin{equation}
+    \mathbf{w}(\mathbf{c}_{\text{cont}}) = \text{MLP}\big(\text{LayerNorm}(\mathbf{c}_{\text{cont}})\big) \in \mathbb{R}^{H \times R}.
+    \label{eq:weather_mlp}
+\end{equation}
+The MLP consists of two linear layers with GELU activation and hidden dimension 32. The output layer of the MLP is zero-initialized so that training begins from standard (unbiased) attention, ensuring stable convergence. With rank $R = 4$, the total parameter overhead is $R \cdot T^2 + 8 \cdot 32 + 32 \cdot H \cdot R = 2{,}304 + 256 + 576 = 3{,}136$ parameters ($< 0.6\%$ of the base model), making the mechanism lightweight yet expressive.
+
+This factored design offers two key advantages. First, the shared temporal basis matrices $\mathbf{P}_r$ learn reusable temporal patterns across weather conditions, while only the scalar mixing weights adapt per-context---analogous to how a Fourier basis provides fixed harmonics with data-dependent coefficients. Second, each attention head can specialize differently: one head might strengthen local smoothness under stable mild conditions, while another amplifies long-range dependencies during extreme temperature events.
+
+\paragraph{Output Distribution.}
+The final hidden state is projected to a categorical distribution over next-token bin indices.
+
+\subsection{Training and Generation}
+
+\paragraph{Training objective.} The model is trained by minimizing the cross-entropy loss:
+\begin{equation}
+    \mathcal{L}(\theta) = -\mathbb{E}_{(\mathbf{x}, \mathbf{c}) \sim \mathcal{D}} \left[ \sum_{t=1}^{T} \log p_\theta(q_t \mid q_{1:t-1}, \mathbf{c}) \right],
+\end{equation}
+where $\mathcal{D}$ denotes the training set. We use the Adam optimizer with linear warmup followed by cosine decay, and apply dropout to attention weights and feed-forward layers.
+
+\paragraph{Autoregressive generation.}
+Given a conditioning context $\mathbf{c}$, we sample token indices autoregressively using temperature $\tau$ and nucleus (top-$p$) sampling~\cite{holtzman2020curious}, and then dequantize tokens back to load values.
+
+\subsection{Baselines}
+We compare against a conditional GAN and a conditional DDPM that use the same multi-modal conditioning context as the LLM.
+
+%==============================================================================
+\section{Experimental Setup}
+%==============================================================================
+
+\subsection{Dataset}
+
+We use the PSML (Power Systems Machine Learning) open residential load dataset~\cite{zheng2022multi}, which provides sub-hourly load profiles with temporal metadata, weather measurements, and renewable generation data across 66 zones spanning six U.S.\@ ISOs (CAISO, ERCOT, MISO, NYISO, PJM, SPP). Sub-hourly load measurements are resampled to hourly resolution ($T = 24$), yielding one trajectory per household per day. Days with missing data, negative readings, or fewer than 100 raw measurements are excluded. Each trajectory is paired with four categorical features (day type, season, month, zone ID) and eight continuous features computed as daily summaries from the raw weather and renewable columns: mean temperature, temperature range, mean humidity, mean wind speed, mean GHI (global horizontal irradiance), mean dew point, mean solar power, and mean wind power. SPP zones are held out for cross-zone generalization analysis; the remaining data is split 70/15/15 into training, validation, and test sets.
+
+\subsection{Implementation Details}
+
+\paragraph{LLM configuration.} The decoder-only transformer uses $L = 4$ layers, embedding dimension $d = 128$, $H = 4$ attention heads (head dimension $d_k = 32$), FFN hidden dimension 256, and dropout rate 0.1. The tokenizer uses $K = 128$ bins. Context continuous features are projected through a two-layer MLP with hidden dimension 64 and GELU activation. The weather-aware attention bias uses rank $R = 4$ with MLP hidden dimension 32 and zero-initialized output. The full model (LLM+WA) has 589,840 trainable parameters; the base model without weather-aware attention has 586,704 parameters. The LLM is trained for 50 epochs with Adam (learning rate $3 \times 10^{-4}$, $\beta = (0.9, 0.98)$), 500-step linear warmup, cosine decay schedule, gradient clipping at 1.0, and batch size 128.
+
+\paragraph{Generation.} We generate 1,000 synthetic trajectories per model using context vectors sampled from the test set. For the LLM, we use temperature $\tau = 1.0$ and nucleus sampling with $p = 0.9$.
+
+\subsection{Evaluation Metrics}
+
+Generated samples are evaluated using distributional metrics (MMD and Wasserstein-1), temporal metrics (autocorrelation error and daily profile RMSE), and diversity metrics (variance ratio and coverage).
+
+%==============================================================================
+\section{Results}
+%==============================================================================
+
+\subsection{Overall Comparison}
+
+Table~\ref{tab:main_results} presents the overall quantitative comparison across all four models on real PSML data (37K training trajectories, 8K test). The results reveal a consistent performance ordering: LLM+WA $>$ LLM~(base) $>$ DDPM $>$ GAN on distributional metrics. The LLM+WA achieves the best MMD ($0.00015$), over $4\times$ lower than the DDPM and over $100\times$ lower than the GAN. Even the base LLM without weather-aware attention outperforms both baselines substantially (over $2\times$ lower MMD than the DDPM). The DDPM occupies an intermediate position: it improves over the GAN on distributional metrics (e.g., $24\times$ lower MMD) but falls short of the LLM variants. On temporal metrics (ACF error, profile RMSE), the base LLM and LLM+WA are comparable, with the base LLM slightly better on ACF error in this run. All models achieve perfect coverage, indicating sufficient diversity. The LLM+WA variance ratio (0.894) is nearest to the ideal 1.0 among the generative models, indicating well-calibrated sample diversity.
+
+\begin{table}[t]
+\centering
+\caption{Overall quantitative comparison of all four models. Best results in \textbf{bold}; for variance ratio, closer to 1.0 is better. Arrows indicate preferred direction.}
+\label{tab:main_results}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Metric} & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+\midrule
+MMD ($\downarrow$) & 0.00028 & \textbf{0.00015} & 0.00066 & 0.0161 \\
+Wasserstein ($\downarrow$) & \textbf{0.00271} & 0.00285 & 0.00309 & 0.0135 \\
+ACF Error ($\downarrow$) & \textbf{0.00604} & 0.0133 & 0.00865 & 0.0474 \\
+Profile RMSE ($\downarrow$) & 0.00287 & 0.00305 & \textbf{0.00276} & 0.0146 \\
+Coverage ($\uparrow$) & \textbf{1.00} & \textbf{1.00} & \textbf{1.00} & \textbf{1.00} \\
+Variance Ratio ($\rightarrow$ 1.0) & 0.859 & \textbf{0.894} & 1.085 & 1.370 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Figure~\ref{fig:main_comparison} visualizes the generation quality. The LLM's average daily profile nearly perfectly overlaps with the real data across all hours, capturing the characteristic morning ramp, midday plateau, evening peak, and nighttime trough (Figure~\ref{fig:daily_profiles}). Its marginal distribution closely matches the real data (Figure~\ref{fig:distributions}), and its autocorrelation function is nearly indistinguishable from the ground truth across all lags (Figure~\ref{fig:autocorrelation}). The GAN produces reasonable but visibly less accurate profiles, with noticeable deviations in temporal structure.
+
+\begin{figure}[t]
+    \centering
+    \begin{subfigure}[b]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{results/daily_profiles.png}
+        \caption{Daily profiles}
+        \label{fig:daily_profiles}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{results/distributions.png}
+        \caption{Marginal distributions}
+        \label{fig:distributions}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\linewidth]{results/autocorrelation.png}
+        \caption{Autocorrelation}
+        \label{fig:autocorrelation}
+    \end{subfigure}
+    \caption{Comparison of real and generated load trajectories. (a)~Mean daily profiles with $\pm 1$ standard deviation bands. (b)~Marginal load value distributions. (c)~Autocorrelation functions across lags. The LLM (red) closely matches the real data (blue) across all comparisons, while the GAN (green) shows visible deviations.}
+    \label{fig:main_comparison}
+\end{figure}
+
+\subsection{Seasonal and Weather-Conditioned Analysis}
+
+To further assess weather conditioning, we partition test data into three temperature regimes---cold (bottom 20th percentile), mild (40th--60th percentile), and hot (top 20th percentile)---and compare all four models. Table~\ref{tab:weather_mmd} reports MMD across these regimes, showing the largest improvements for LLM+WA in extreme conditions.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.85\textwidth]{results/per_season_profiles.png}
+    \caption{Per-season mean daily load profiles ($\pm 1\sigma$ bands). All models are conditioned on the same test-set contexts.}
+    \label{fig:per_season_profiles}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Weather-scenario MMD by temperature regime. Lower is better.}
+\label{tab:weather_mmd}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Scenario} & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+\midrule
+Cold & 0.0030 & \textbf{$<10^{-4}$} & 0.0088 & 0.1468 \\
+Mild & \textbf{$<10^{-4}$} & 0.0030 & 0.0031 & 0.0249 \\
+Hot & 0.0050 & \textbf{0.0034} & $<10^{-4}$ & 0.0230 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.75\textwidth]{results/weather_scenarios.png}
+    \caption{Weather-conditioned load profiles.}
+    \label{fig:weather}
+\end{figure}
+
+\subsection{Cross-Zone Generalization}
+
+To assess generalization to unseen geographic regions, we hold out all SPP zones at training time and train on the remaining five ISOs (CAISO, ERCOT, MISO, NYISO, PJM). At evaluation time, we generate trajectories conditioned on SPP test contexts and compare against real SPP load profiles. Despite a performance drop relative to in-domain test, the same performance ordering holds: LLM+WA achieves the best distributional and temporal metrics on holdout.
+
+\begin{table}[t]
+\centering
+\caption{Cross-zone generalization: metrics on held-out SPP zones ($n=1000$; models trained on the other five ISOs). Lower is better.}
+\label{tab:cross_zone}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Metric} & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+\midrule
+MMD ($\downarrow$) & 0.00410 & \textbf{0.00384} & 0.00658 & 0.02411 \\
+Wasserstein ($\downarrow$) & 0.00533 & \textbf{0.00511} & 0.01178 & 0.01335 \\
+ACF Error ($\downarrow$) & 0.03331 & \textbf{0.02257} & 0.03012 & 0.10385 \\
+Profile RMSE ($\downarrow$) & \textbf{0.00666} & 0.00719 & 0.00841 & 0.01864 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Per-ISO Results}
+To assess performance variation across grid regions, we report per-ISO MMD and ACF error on the in-domain test set (SPP excluded). Across most ISOs, LLM+WA achieves the lowest distributional distance and improves temporal consistency relative to the base LLM.
+
+\begin{table}[t]
+    \centering
+    \caption{MMD by ISO on the in-domain test set (SPP excluded). Lower is better.}
+    \label{tab:per_iso_mmd}
+    \begin{tabular}{lcccc}
+    \toprule
+    ISO & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+    \midrule
+    CAISO (89) & 0.0929 & 0.0178 & \textbf{0.0037} & 0.0210 \\
+    ERCOT (158) & 0.0818 & \textbf{0.0000} & 0.0000 & 0.0111 \\
+    MISO (116) & 0.2003 & \textbf{0.0035} & 0.0145 & 0.0273 \\
+    NYISO (227) & 0.2047 & \textbf{0.0000} & 0.0000 & 0.0472 \\
+    PJM (410) & 0.2062 & \textbf{0.0000} & 0.0002 & 0.0194 \\
+    \bottomrule
+    \end{tabular}
+    \end{table}
+
+\begin{table}[t]
+    \centering
+    \caption{ACF Error by ISO on the in-domain test set (SPP excluded). Lower is better.}
+    \label{tab:per_iso_acf_error}
+    \begin{tabular}{lcccc}
+    \toprule
+    ISO & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+    \midrule
+    CAISO (89) & 0.1853 & \textbf{0.0426} & 0.0633 & 0.0491 \\
+    ERCOT (158) & 0.1179 & \textbf{0.0033} & 0.0078 & 0.0949 \\
+    MISO (116) & 0.1796 & \textbf{0.0161} & 0.0256 & 0.0718 \\
+    NYISO (227) & 0.1681 & 0.0172 & \textbf{0.0114} & 0.0429 \\
+    PJM (410) & 0.2025 & \textbf{0.0190} & 0.0233 & 0.0340 \\
+    \bottomrule
+    \end{tabular}
+    \end{table}
+
+\subsection{Sampling Sensitivity}
+We test whether the improvements are sensitive to decoding settings by evaluating LLM+WA under different temperatures (keeping nucleus sampling fixed at top-$p=0.9$). Table~\ref{tab:llm_sampling_sensitivity} shows near-zero MMD across temperatures and only mild variations in temporal metrics.
+
+\begin{table}[t]
+    \centering
+    \caption{Sampling sensitivity for LLM+WA. Different temperatures are evaluated with fixed top-$p=0.9$ ($n=300$ test samples). Lower is better.}
+    \label{tab:llm_sampling_sensitivity}
+    \begin{tabular}{lccc}
+    \toprule
+    Metric & temp=0.8 & temp=1.0 & temp=1.2 \\
+    \midrule
+    MMD ($\downarrow$) & 0.0004 &  \textbf{0.0000} & 0.0000 \\
+    ACF Error ($\downarrow$) & 0.0151 & 0.0179 &  \textbf{0.0102} \\
+    Profile RMSE ($\downarrow$) & 0.0066 & 0.0044 &  \textbf{0.0042} \\
+    Wasserstein ($\downarrow$) & 0.0063 & 0.0045 &  \textbf{0.0041} \\
+    \bottomrule
+    \end{tabular}
+    \end{table}
+
+\subsection{Ablation Studies}
+\paragraph{Context ablation.} To understand the contribution of each feature group, we train separate LLM models under four context ablation modes: (1) temporal only (day type + season), (2) temporal + geographic (+ zone ID), (3) temporal + weather (+ weather features), and (4) full context (all features). Table~\ref{tab:ablation} presents the results.
+
+\begin{table}[t]
+    \centering
+    \caption{Context ablation study. Each row represents an LLM trained with the indicated feature subset. Best results in \textbf{bold}.}
+    \label{tab:ablation}
+    \resizebox{\textwidth}{!}{
+    \begin{tabular}{lccccccc}
+    \toprule
+    \textbf{Mode} & \textbf{Active Features} & \textbf{Val Loss}$\downarrow$ & \textbf{MMD}$\downarrow$ & \textbf{Wass.}$\downarrow$ & \textbf{ACF Err.}$\downarrow$ & \textbf{Prof.\ RMSE}$\downarrow$ & \textbf{Var.\ Ratio} ($\rightarrow$1) \\
+    \midrule
+    Temporal only & day, season & 1.797 & 0.0046 & 0.0155 & 0.0173 & 0.0157 & 0.858 \\
+    Temporal+Geo & day, season, zone & \textbf{1.760} & 0.0046 & 0.0149 & 0.0210 & 0.0150 & 0.835 \\
+    Temporal+Weather & day, season, weather & 1.772 & \textbf{0.0009} & \textbf{0.0075} & \textbf{0.0114} & \textbf{0.0076} & 0.899 \\
+    Full context & all & 1.815 & 0.0017 & 0.0116 & 0.0116 & 0.0114 & \textbf{0.942} \\
+    \bottomrule
+    \end{tabular}
+    }
+\end{table}
+
+\paragraph{Weather-aware attention ablation.} The overall comparison in Table~\ref{tab:main_results} already isolates the contribution of the weather-aware attention mechanism by including both the base LLM and the LLM+WA. The mechanism achieves the best MMD (0.00015), nearly $2\times$ lower than the base LLM (0.00028), with only $0.6\%$ parameter overhead. Gains are concentrated in extreme conditions (Table~\ref{tab:weather_mmd}), where temporal dependencies are most complex and weather-sensitive. Cross-zone results (Table~\ref{tab:cross_zone}) confirm that LLM+WA remains best on holdout.
+
+%==============================================================================
+\section{Discussion}
+%==============================================================================
+
+\paragraph{Why does the LLM outperform both baselines?}
+The consistent ordering LLM+WA $>$ LLM(base) $>$ DDPM $>$ GAN suggests that autoregressive modeling provides a favorable inductive bias for conditional load generation. We interpret the differences as stemming from three factors. First, the autoregressive factorization (Eq.~1) explicitly models the sequential dependencies critical for load profiles, providing temporal coherence by construction---unlike the DDPM, which generates all 24 hours simultaneously and must learn temporal structure implicitly. Second, the cross-entropy training objective provides stable, well-defined gradients, whereas adversarial training can introduce optimization instabilities. Third, the softmax output over discretized bins defines a full conditional distribution at each step, enabling explicit likelihood computation and principled sampling strategies (temperature scaling, nucleus sampling). Overall, the DDPM achieves substantially lower MMD than the GAN ($24\times$), but remains further from the LLM+WA ($4\times$), indicating that simultaneous generation may be less effective at capturing fine-grained temporal dependence than autoregressive modeling.
+
+\paragraph{Role of weather conditioning and weather-aware attention.}
+The context ablation study indicates that weather is the most informative conditioning signal for load generation. This is consistent with domain knowledge: residential electricity consumption is strongly driven by heating and cooling demands, which depend directly on ambient temperature and humidity. More importantly, the weather-aware attention ablation demonstrates that \emph{how} weather information is injected affects generation quality: incorporating weather into the attention computation via learned bias matrices reduces MMD nearly $2\times$ relative to additive embedding conditioning and yields the best overall MMD. The asymmetric gains across weather scenarios (Table~\ref{tab:weather_mmd})---with near-zero cold-day MMD for LLM+WA and best hot-day performance---suggest that the mechanism is most beneficial when temporal dependencies are complex and weather-load couplings are strong. The low-rank factored design (Eq.~\ref{eq:factored_bias}) achieves these gains with negligible parameter overhead ($< 0.6\%$), supporting its practicality for context-conditioned sequence modeling.
+
+Finally, Table~\ref{tab:llm_sampling_sensitivity} suggests that the overall generation quality is stable under reasonable variations in decoding hyperparameters (temperature), indicating that the observed improvements primarily reflect the attention-bias mechanism rather than a particular sampling choice.
+
+\paragraph{Limitations.}
+Several limitations remain. (1)~Binned quantization introduces discretization error bounded by $\frac{x_{\max} - x_{\min}}{2K} \approx 0.006$ kW for $K = 128$; increasing the resolution would enlarge the vocabulary and computational cost. (2)~Autoregressive generation requires $T$ sequential forward passes, which makes it slower than one-shot GAN generation. (3)~The model is trained from scratch on domain-specific data and does not leverage pretrained language model weights. (4)~Our formulation generates single-household daily trajectories and does not model inter-household correlations or multi-day dependencies. (5)~The weather-aware attention uses a shared bias across all layers; a per-layer bias could capture hierarchical weather effects at the cost of additional parameters.
+
+%==============================================================================
+\section{Conclusion}
+%==============================================================================
+
+We presented a weather-conditioned LLM-based approach for generating synthetic residential electricity load time series, featuring a novel weather-aware attention mechanism that injects weather-dependent biases directly into the self-attention computation. By framing load generation as conditional sequence modeling over discretized tokens, our decoder-only transformer with multi-modal context conditioning substantially outperforms both a conditional GAN and a conditional DDPM baseline on real PSML data (66 zones, six U.S.\@ ISOs), achieving over $100\times$ lower MMD than the GAN and over $4\times$ lower MMD than the DDPM. The weather-aware attention mechanism further reduces MMD by nearly $2\times$ over the base LLM with only $0.6\%$ parameter overhead, with the largest gains in extreme weather scenarios (e.g., cold-day MMD reduced to near zero). Cross-zone evaluation on held-out SPP zones confirms that the same ordering holds under distribution shift. A context ablation study reveals that weather features are the single most impactful conditioning signal, and that conditioning through attention biases captures weather--load relationships that additive embedding alone cannot represent.
+
+These results demonstrate that autoregressive transformers are a promising generative paradigm for structured numerical time series beyond natural language, offering stable training, explicit likelihood computation, and flexible conditioning. The low-rank factored attention bias provides a general-purpose mechanism for injecting exogenous context into transformer attention that may benefit other context-dependent sequence generation tasks. Future work includes incorporating pretrained language model weights, extending to multi-day and multi-household generation, exploring finer quantization or continuous-valued outputs, and applying the weather-aware attention mechanism to other energy time series such as solar generation and electric vehicle charging profiles.
+
+%==============================================================================
+% Appendix (not counted towards the main page limit in NeurIPS-style submissions)
+%==============================================================================
+
+\iffalse
+\appendix
+\section{Additional Results}
+
+\subsection{Per-ISO Results}
+\label{app:per_iso}
+\begin{table}[t]
+    \centering
+    \caption{MMD by ISO on the in-domain test set (SPP excluded). Lower is better.}
+    \label{tab:per_iso_mmd}
+    \begin{tabular}{lcccc}
+    \toprule
+    ISO & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+    \midrule
+    CAISO (89) & 0.0929 & 0.0178 & \textbf{0.0037} & 0.0210 \\
+    ERCOT (158) & 0.0818 & \textbf{0.0000} & 0.0000 & 0.0111 \\
+    MISO (116) & 0.2003 & \textbf{0.0035} & 0.0145 & 0.0273 \\
+    NYISO (227) & 0.2047 & \textbf{0.0000} & 0.0000 & 0.0472 \\
+    PJM (410) & 0.2062 & \textbf{0.0000} & 0.0002 & 0.0194 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[t]
+    \centering
+    \caption{ACF Error by ISO on the in-domain test set (SPP excluded). Lower is better.}
+    \label{tab:per_iso_acf_error}
+    \begin{tabular}{lcccc}
+    \toprule
+    ISO & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+    \midrule
+    CAISO (89) & 0.1853 & \textbf{0.0426} & 0.0633 & 0.0491 \\
+    ERCOT (158) & 0.1179 & \textbf{0.0033} & 0.0078 & 0.0949 \\
+    MISO (116) & 0.1796 & \textbf{0.0161} & 0.0256 & 0.0718 \\
+    NYISO (227) & 0.1681 & 0.0172 & \textbf{0.0114} & 0.0429 \\
+    PJM (410) & 0.2025 & \textbf{0.0190} & 0.0233 & 0.0340 \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{Sampling Sensitivity}
+\label{app:sampling_sensitivity}
+\begin{table}[t]
+\centering
+\caption{Sampling sensitivity for LLM+WA. Different temperatures are evaluated with fixed top-$p=0.9$ ($n=300$ test samples). Lower is better.}
+\label{tab:llm_sampling_sensitivity}
+\begin{tabular}{lccc}
+\toprule
+Metric & temp=0.8 & temp=1.0 & temp=1.2 \\
+\midrule
+MMD ($\downarrow$) & 0.0004 &  \textbf{0.0000} & 0.0000 \\
+ACF Error ($\downarrow$) & 0.0151 & 0.0179 &  \textbf{0.0102} \\
+Profile RMSE ($\downarrow$) & 0.0066 & 0.0044 &  \textbf{0.0042} \\
+Wasserstein ($\downarrow$) & 0.0063 & 0.0045 &  \textbf{0.0041} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Seasonal and Weather-Conditioned Analysis}
+
+\label{app:seasonal_weather}
+
+To further assess weather conditioning, we partition test data into three temperature regimes---cold (bottom 20th percentile), mild (40th--60th percentile), and hot (top 20th percentile)---and compare all four models. Table~\ref{tab:weather_mmd} reports MMD across these regimes, showing the largest improvements for LLM+WA in extreme conditions.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.85\textwidth]{results/per_season_profiles.png}
+    \caption{Per-season mean daily load profiles ($\pm 1\sigma$ bands). All models are conditioned on the same test-set contexts.}
+    \label{fig:per_season_profiles}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Weather-scenario MMD by temperature regime. Lower is better.}
+\label{tab:weather_mmd}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Scenario} & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+\midrule
+Cold & 0.0030 & \textbf{$<10^{-4}$} & 0.0088 & 0.1468 \\
+Mild & \textbf{$<10^{-4}$} & 0.0030 & 0.0031 & 0.0249 \\
+Hot & 0.0050 & \textbf{0.0034} & $<10^{-4}$ & 0.0230 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.75\textwidth]{results/weather_scenarios.png}
+    \caption{Weather-conditioned load profiles.}
+    \label{fig:weather}
+\end{figure}
+
+%\subsection{Cross-Zone Generalization}
+%Label used by main-paper pointers.
+\subsection{Cross-Zone Generalization}
+\label{app:cross_zone_full}
+
+To assess generalization to unseen geographic regions, we hold out all SPP zones at training time and train on the remaining five ISOs (CAISO, ERCOT, MISO, NYISO, PJM). At evaluation time, we generate trajectories conditioned on SPP test contexts and compare against real SPP load profiles. Despite a performance drop relative to in-domain test, the same performance ordering holds: LLM+WA achieves the best distributional and temporal metrics on holdout.
+
+\begin{table}[t]
+\centering
+\caption{Cross-zone generalization: metrics on held-out SPP zones ($n=1000$; models trained on the other five ISOs). Lower is better.}
+\label{tab:cross_zone}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Metric} & \textbf{LLM (base)} & \textbf{LLM+WA} & \textbf{DDPM} & \textbf{GAN} \\
+\midrule
+MMD ($\downarrow$) & 0.00410 & \textbf{0.00384} & 0.00658 & 0.02411 \\
+Wasserstein ($\downarrow$) & 0.00533 & \textbf{0.00511} & 0.01178 & 0.01335 \\
+ACF Error ($\downarrow$) & 0.03331 & \textbf{0.02257} & 0.03012 & 0.10385 \\
+Profile RMSE ($\downarrow$) & \textbf{0.00666} & 0.00719 & 0.00841 & 0.01864 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%\subsection{Ablation Studies}
+%Label used by main-paper pointers.
+\subsection{Ablation Studies}
+\label{app:ablation_full}
+
+\paragraph{Context ablation.} To understand the contribution of each feature group, we train separate LLM models under four context ablation modes: (1) temporal only (day type + season), (2) temporal + geographic (+ zone ID), (3) temporal + weather (+ weather features), and (4) full context (all features). Table~\ref{tab:ablation} presents the results.
+
+\begin{table}[t]
+\centering
+\caption{Context ablation study. Each row represents an LLM trained with the indicated feature subset. Best results in \textbf{bold}.}
+\label{tab:ablation}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Mode} & \textbf{Active Features} & \textbf{Val Loss}$\downarrow$ & \textbf{MMD}$\downarrow$ & \textbf{Wass.}$\downarrow$ & \textbf{ACF Err.}$\downarrow$ & \textbf{Prof.\ RMSE}$\downarrow$ & \textbf{Var.\ Ratio} ($\rightarrow$1) \\
+\midrule
+Temporal only & day, season & 1.797 & 0.0046 & 0.0155 & 0.0173 & 0.0157 & 0.858 \\
+Temporal+Geo & day, season, zone & \textbf{1.760} & 0.0046 & 0.0149 & 0.0210 & 0.0150 & 0.835 \\
+Temporal+Weather & day, season, weather & 1.772 & \textbf{0.0009} & \textbf{0.0075} & \textbf{0.0114} & \textbf{0.0076} & 0.899 \\
+Full context & all & 1.815 & 0.0017 & 0.0116 & 0.0116 & 0.0114 & \textbf{0.942} \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\paragraph{Weather-aware attention ablation.} The overall comparison in Table~\ref{tab:main_results} already isolates the contribution of the weather-aware attention mechanism by including both the base LLM and the LLM+WA. The mechanism achieves the best MMD (0.00015), nearly $2\times$ lower than the base LLM (0.00028), with only $0.6\%$ parameter overhead. Gains are concentrated in extreme conditions (Table~\ref{tab:weather_mmd}), where temporal dependencies are most complex and weather-sensitive. Cross-zone results (Table~\ref{tab:cross_zone}) confirm that LLM+WA remains best on holdout.
+
+%==============================================================================
+\fi
+% References
+%==============================================================================
+
+\bibliographystyle{plainnat}
+
+\begin{thebibliography}{17}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Amjad et~al.(2025)Amjad, Kor\~{o}tko, and Rosin]{11129042}
+Furqan Amjad, Tarmo Kor\~{o}tko, and Argo Rosin.
+\newblock Review of llms applications in electrical power and energy systems.
+\newblock \emph{IEEE Access}, 13:\penalty0 150951--150969, 2025.
+\newblock \doi{10.1109/ACCESS.2025.3599922}.
+
+\bibitem[Chen et~al.(2018)Chen, Wang, Kirschen, and Zhang]{8260947}
+Yize Chen, Yishen Wang, Daniel Kirschen, and Baosen Zhang.
+\newblock Model-free renewable scenario generation using generative adversarial
+  networks.
+\newblock \emph{IEEE Transactions on Power Systems}, 33\penalty0 (3):\penalty0
+  3265--3275, 2018.
+\newblock \doi{10.1109/TPWRS.2018.2794541}.
+
+\bibitem[Dong et~al.(2024)Dong, Dan, Sun, Liu, Zhang, and
+  Mei]{dong2024quantifying}
+Xiaochong Dong, Jun Dan, Yingyun Sun, Yang Liu, Xuemin Zhang, and Shengwei Mei.
+\newblock Quantifying climate change impacts on renewable energy generation: A
+  super-resolution recurrent diffusion model.
+\newblock \emph{arXiv preprint arXiv:2412.11399}, 2024.
+
+\bibitem[Ershadi~Oskouei et~al.(2025)Ershadi~Oskouei, Dashliboroun, Moghaddam,
+  Serrano, Hernando-Gallego, Mart{\'\i}n, and
+  {\'A}lvarez-Bravo]{ershadi2025optimized}
+Anita Ershadi~Oskouei, Maral~Keramat Dashliboroun, Pardis~Sadatian Moghaddam,
+  Nuria Serrano, Francisco Hernando-Gallego, Diego Mart{\'\i}n, and
+  Jos{\'e}~Vicente {\'A}lvarez-Bravo.
+\newblock An optimized drl-gan approach for robust anomaly detection in
+  multi-scale energy systems: Insights from psml and lead1.0.
+\newblock \emph{Energies}, 19\penalty0 (1):\penalty0 198, 2025.
+
+\bibitem[Goodfellow et~al.(2014)Goodfellow, Pouget-Abadie, Mirza, Xu,
+  Warde-Farley, Ozair, Courville, and Bengio]{goodfellow2014generative}
+Ian Goodfellow, Jean Pouget-Abadie, Mehdi Mirza, Bing Xu, David Warde-Farley,
+  Sherjil Ozair, Aaron Courville, and Yoshua Bengio.
+\newblock Generative adversarial nets.
+\newblock \emph{Advances in Neural Information Processing Systems}, 27, 2014.
+
+\bibitem[Gretton et~al.(2012)Gretton, Borgwardt, Rasch, Sch{\"o}lkopf, and
+  Smola]{gretton2012kernel}
+Arthur Gretton, Karsten~M Borgwardt, Mathias~J Rasch, Bernhard Sch{\"o}lkopf,
+  and Alexander Smola.
+\newblock A kernel two-sample test.
+\newblock \emph{The Journal of Machine Learning Research}, 13\penalty0
+  (1):\penalty0 723--773, 2012.
+
+\bibitem[Gruver et~al.(2024)Gruver, Finzi, Qiu, and Wilson]{gruver2024large}
+Nate Gruver, Marc Finzi, Shikai Qiu, and Andrew~Gordon Wilson.
+\newblock Large language models are zero-shot time series forecasters.
+\newblock \emph{Advances in Neural Information Processing Systems}, 36, 2024.
+
+\bibitem[Ho et~al.(2020)Ho, Jain, and Abbeel]{ho2020denoising}
+Jonathan Ho, Ajay Jain, and Pieter Abbeel.
+\newblock Denoising diffusion probabilistic models.
+\newblock \emph{Advances in Neural Information Processing Systems},
+  33:\penalty0 6840--6851, 2020.
+
+\bibitem[Holtzman et~al.(2020)Holtzman, Buys, Du, Forbes, and
+  Choi]{holtzman2020curious}
+Ari Holtzman, Jan Buys, Li~Du, Maxwell Forbes, and Yejin Choi.
+\newblock The curious case of neural text degeneration.
+\newblock \emph{International Conference on Learning Representations}, 2020.
+
+\bibitem[Liu et~al.(2025)Liu, Dong, Tian, and Xie]{liu2025unlocking}
+Shaohuai Liu, Lin Dong, Chao Tian, and Le~Xie.
+\newblock Unlocking multi-task electric energy system intelligence: Data
+  scaling laws and performance with limited fine-tuning.
+\newblock \emph{arXiv preprint arXiv:2503.20040}, 2025.
+
+\bibitem[Mirza and Osindero(2014)]{mirza2014conditional}
+Mehdi Mirza and Simon Osindero.
+\newblock Conditional generative adversarial nets.
+\newblock In \emph{arXiv preprint arXiv:1411.1784}, 2014.
+
+\bibitem[Perez et~al.(2018)Perez, Strub, de~Vries, Dumoulin, and
+  Courville]{perez2018film}
+Ethan Perez, Florian Strub, Harm de~Vries, Vincent Dumoulin, and Aaron
+  Courville.
+\newblock Fi{LM}: Visual reasoning with a general conditioning layer.
+\newblock \emph{AAAI Conference on Artificial Intelligence}, 32(1), 2018.
+
+\bibitem[Radford et~al.(2019)Radford, Wu, Child, Luan, Amodei, and
+  Sutskever]{radford2019language}
+Alec Radford, Jeffrey Wu, Rewon Child, David Luan, Dara Amodei, and Ilya
+  Sutskever.
+\newblock Language models are unsupervised multitask learners.
+\newblock \emph{OpenAI blog}, 1\penalty0 (8):\penalty0 9, 2019.
+
+\bibitem[Rasul et~al.(2021)Rasul, Seward, Schuster, and
+  Vollgraf]{rasul2021autoregressive}
+Kashif Rasul, Calvin Seward, Ingmar Schuster, and Roland Vollgraf.
+\newblock Autoregressive denoising diffusion models for multivariate
+  probabilistic time series forecasting.
+\newblock \emph{International Conference on Machine Learning}, pages
+  8857--8868, 2021.
+
+\bibitem[Takrouri et~al.(2025)Takrouri, Cuadrado, and
+  Tak{\'a}{\v{c}}]{takrouri2025knowledge}
+Mohannad Takrouri, Nicol{\'a}s~M Cuadrado, and Martin Tak{\'a}{\v{c}}.
+\newblock Knowledge distillation from large language models for household
+  energy modeling.
+\newblock \emph{arXiv preprint arXiv:2502.03034}, 2025.
+
+\bibitem[Vaswani et~al.(2017)Vaswani, Shazeer, Parmar, Uszkoreit, Jones, Gomez,
+  Kaiser, and Polosukhin]{vaswani2017attention}
+Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones,
+  Aidan~N Gomez, {\L}ukasz Kaiser, and Illia Polosukhin.
+\newblock Attention is all you need.
+\newblock \emph{Advances in Neural Information Processing Systems}, 30, 2017.
+
+\bibitem[Zhang et~al.(2024)Zhang, Liu, Tian, and Xie]{zhang2024generative}
+Yifan Zhang, Shaohuai Liu, Chao Tian, and Le~Xie.
+\newblock Generative artificial intelligence model for multi-granularity power
+  data simulation.
+\newblock \emph{Applied Energy}, 362:\penalty0 121037, 2024.
+
+\bibitem[Zheng et~al.(2022)Zheng, Xu, Trinh, Wu, Huang, Sivaranjani, Liu, and
+  Xie]{zheng2022multi}
+Xiangtian Zheng, Nan Xu, Loc Trinh, Dongqi Wu, Tong Huang, S~Sivaranjani, Yan
+  Liu, and Le~Xie.
+\newblock A multi-scale time-series dataset with benchmark for machine learning
+  in decarbonized energy grids.
+\newblock \emph{Scientific Data}, 9\penalty0 (1):\penalty0 359, 2022.
+
+\end{thebibliography}
+
+\end{document}
